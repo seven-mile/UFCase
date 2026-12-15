@@ -10,6 +10,7 @@
 #include <string>
 #include <array>
 #include <stdexcept>
+#include <string_view>
 
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
@@ -24,6 +25,35 @@ namespace
                       << std::dec << "\n";
             throw std::runtime_error("WCP operation failed");
         }
+    }
+
+    // Opt in only for this short-lived collector. Never modify account policy.
+    void enable_privileges(std::wstring_view mode)
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token))
+            check(HRESULT_FROM_WIN32(GetLastError()), "OpenProcessToken");
+        struct CloseToken
+        {
+            HANDLE token;
+            ~CloseToken() { CloseHandle(token); }
+        } close{token};
+        auto enable = [&](const wchar_t *name) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (!LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+                check(HRESULT_FROM_WIN32(GetLastError()), "LookupPrivilegeValue");
+            SetLastError(ERROR_SUCCESS);
+            auto ok = AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr);
+            auto error = GetLastError();
+            if (!ok || error != ERROR_SUCCESS)
+                check(error ? HRESULT_FROM_WIN32(error) : E_FAIL, "AdjustTokenPrivileges");
+        };
+        if (mode == L"backup" || mode == L"both")
+            enable(L"SeBackupPrivilege");
+        if (mode == L"restore" || mode == L"both")
+            enable(L"SeRestorePrivilege");
     }
 
     template <class T> T proc(HMODULE dll, const char *name)
@@ -145,9 +175,17 @@ namespace
 } // namespace
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc != 1 && (argc != 3 || std::wstring_view(argv[1]) != L"--out"))
+    std::wstring_view mode;
+    int pos = 1;
+    if (argc >= 3 && std::wstring_view(argv[1]) == L"--privileges")
     {
-        std::cerr << "ufcase_wcp [--out NEW_DB]\n";
+        mode = argv[2];
+        pos += 2;
+    }
+    if ((pos != 1 && mode != L"backup" && mode != L"restore" && mode != L"both") ||
+        (argc != pos && (argc != pos + 2 || std::wstring_view(argv[pos]) != L"--out")))
+    {
+        std::cerr << "ufcase_wcp [--privileges backup|restore|both] [--out NEW_DB]\n";
         return 1;
     }
     try
@@ -160,7 +198,9 @@ int wmain(int argc, wchar_t **argv)
                 CoUninitialize();
             }
         } apartment;
-        return probe(argc == 3 ? fs::path(argv[2]) : fs::path{});
+        if (!mode.empty())
+            enable_privileges(mode);
+        return probe(argc == pos ? fs::path{} : fs::path(argv[pos + 1]));
     }
     catch (const std::exception &e)
     {

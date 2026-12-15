@@ -220,6 +220,31 @@ class QueryTest(unittest.TestCase):
         self.assertEqual(self.rows("show", 1)[0]["name"], "P")
         cli("--snapshot", self.db, "file", "foo", code=1)
 
+    def test_store_comparison(self):
+        def capture(label, version, resource, count):
+            folder = self.root / label
+            self.write(f"{label}/one.manifest", f"""<assembly xmlns="{ASM}">
+                <assemblyIdentity name="A"/>
+                <file name="{resource}"/>
+                <dependency><dependentAssembly>
+                  <assemblyIdentity name="B" version="{version}"/>
+                </dependentAssembly></dependency>
+                </assembly>""")
+            if count == 2:
+                self.write(f"{label}/other.manifest", f'<assembly xmlns="{ASM}"><assemblyIdentity name="C"/></assembly>')
+            out = self.root / (label + ".db")
+            cli("import", folder, "--out", out)
+            return out
+
+        left = capture("raw", "1", "a.dll", 1)
+        right = capture("wcp", "2", "b.dll", 2)
+        script = Path(__file__).with_name("compare_stores.py")
+        result = json.loads(subprocess.check_output([sys.executable, script, left, right]))
+        self.assertEqual(result["shared_definitions"], 1)
+        self.assertEqual(result["right_only"], ['{"name":"C"}'])
+        self.assertEqual(result["different_resources"], ['{"name":"A"}'])
+        self.assertEqual(result["different_references"], ['{"name":"A"}'])
+
     def test_errors_and_read_only(self):
         cli("import", self.root, "--out", self.db, code=1)
         cli("--snapshot", self.db, "stats", code=1)

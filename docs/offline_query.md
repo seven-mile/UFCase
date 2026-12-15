@@ -67,9 +67,28 @@ For a small portable test without an image or dictionary:
 
 `import-image` looks for a unique installed servicing stack matching the build architecture under servicing/Version and WinSxS. Pass `--dictionary PATH_TO_WCP_DLL` after the output path to select a dictionary explicitly for another architecture, an ambiguous image or an extracted folder. For ordinary `import`, compressed files need this explicit switch. The DLL is mapped as a resource, with no execution of image code. Decode errors are reported per file. A missing or ambiguous requested dictionary is an initialization error. Portable builds can process plain XML and read the resulting snapshots.
 
-**WCP experiment.** Run `x64/msvc/ufcase_wcp.exe` without arguments to initialize WCP, get IStore and ICSIStore, enumerate one assembly and parse its XML stream. This is a separate process. It loads executable code only from the running Windows installation and does not adjust token privileges. On the local standard-user run WcpInitialize succeeded and GetSystemStore(IStore) returned 0x80070005. Successful elevated enumeration is still unverified.
+**WCP experiment.** Run `x64/msvc/ufcase_wcp.exe` without arguments to initialize WCP, get IStore and ICSIStore, enumerate one assembly and parse its XML stream. The separate process loads WCP only from the running Windows installation. By default it does not change privileges or trigger UAC. In an elevated shell, test the probe first and then capture into a new file.
 
-If the probe succeeds, `ufcase_wcp.exe --out NEW_DB` enumerates the online store into a separate assembly-only snapshot using the shared parser and writer. WCP source paths are enumeration ordinals, not disk paths. Inspect issues before comparing. For a coverage check, open the raw database read-only with a SQLite client and attach the WCP snapshot as `wcp`. Run this query and then swap the two inputs. Compare exact definitions, not snapshot-local IDs or unresolved declarations.
+```powershell
+.\x64\msvc\ufcase_wcp.exe --privileges backup
+if ($LASTEXITCODE -eq 0) {
+    .\x64\msvc\ufcase_wcp.exe --privileges backup --out x64\wcp.db
+}
+```
+
+The switch enables privileges already assigned to the collector process token for its lifetime. It does not change account policy. Results on the tested amd64 servicing stack 10.0.26100.10248:
+
+| Token | Explicitly enabled | Probe result |
+| --- | --- | --- |
+| Standard | None | GetSystemStore(IStore) returned 0x80070005 |
+| Elevated | None or restore only | Same access denial |
+| Elevated | Backup only or both | Read and parsed the first manifest |
+
+The diagnostic modes are `backup`, `restore` and `both`. The full capture used only `backup`. It read 37,801 manifests without errors. This verifies online read access on one system. Offline stores and CBS sessions may have different requirements.
+
+WCP paths are enumeration ordinals. Compare the two snapshots without elevation using `python query/tests/compare_stores.py x64/windows.db x64/wcp.db`. The script rejects partial snapshots and compares exact assembly definitions, document multiplicity, resource declarations and outgoing reference multisets with their contexts. It ignores paths, line numbers, local IDs, order and MUM-only facts. The two readers agreed on all 37,801 definitions, 78,029 references, 65,606 file declarations, 692,132 keys and 1,558,023 values in this run. Both readers use the same parser, so shared extraction omissions are outside this check.
+
+For a coverage check, open the raw database read-only with a SQLite client and attach the WCP snapshot as `wcp`. Run this query and then swap the two inputs. Compare exact definitions, not snapshot-local IDs or unresolved declarations.
 
 ```sql
 SELECT identity FROM main.entity WHERE kind='assembly' AND defined=1
@@ -253,6 +272,6 @@ A local run over 3,072 MUMs found 14,618 identities and 30,131 declarations with
 
 ## Planned extensions
 
-1. Validate the experimental WCP reader against the raw snapshot and integrate a Windows collector with the existing Host. Record CBS state, CSI definitions and actual binding evidence separately. Keep host architecture selection and process isolation.
+1. Repeat the comparison across builds and architectures, then integrate a Windows collector with the existing Host. Record CBS state, CSI definitions and actual binding evidence separately. Keep host architecture selection and process isolation.
 2. Add image provenance, scan coverage and normalized resource facts before comparing builds. Pair versions only when identity families and capture scopes support the comparison.
 3. Migrate individual UI queries and publish reviewed derived data for web use. Preserve evidence and uncertainty through both interfaces. Keep write operations separate from snapshot queries.
