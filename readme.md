@@ -22,6 +22,20 @@ The Windows servicing stack is not just Windows Update. Updates arrive as MSU/CA
 
 UFCase documents these concepts because much of the useful detail is undocumented or only visible through internal interfaces. Read [Servicing Stack Concepts](./docs/servicing_stack_concepts.md) first for the power-user level overview, then continue to [Manifest Schema Notes](./docs/manifest_schema.md) for the lower-level XML/schema research.
 
+## Offline MUM queries
+
+The standalone [Query Core and CLI](./docs/offline_query.md) import package manifests into a portable SQLite snapshot. Use it to follow package, assembly, driver and capability references in either direction without starting WinUI or a servicing host. This read-only workflow requires access to the input files and a writable output directory. It does not require elevation for readable inputs.
+
+```powershell
+cmake -S query -B x64/query -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build x64/query
+ctest --test-dir x64/query --output-on-failure
+.\x64\query\ufcase.exe import "$env:windir\servicing\Packages" --out x64\packages.db
+.\x64\query\ufcase.exe --snapshot x64\packages.db list --kind package --limit 10
+```
+
+See the [architecture, schema, example queries and real-image verification](./docs/offline_query.md). The snapshot records declared references. Use the desktop application to inspect servicing state.
+
 ## Architecture
 
 UFCase keeps the UI and servicing work separated. The WinUI process owns navigation and view models; per-image host processes load CBS/WCP/CSI APIs and expose image, package, feature, component, and manifest data back to the UI through WinRT/COM interfaces.
@@ -50,6 +64,7 @@ flowchart LR
 
 ## Project Organization
 
+- `query`: standalone C++20 library, offline MUM importer, SQLite snapshot CLI and tests.
 - `UFCase`: the WinUI 3 frontend, navigation, view models, image selector, package/component/feature pages, and manifest viewer windows.
 - `UFCase.Host`: the out-of-process C++/WinRT servicing host for one Windows image.
 - `UFCase.Interface`: the shared WinRT interface contract used across the UI, host, and proxy/stub.

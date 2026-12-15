@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.24)
+project(UFCaseQuery LANGUAGES C CXX)
+include(FetchContent)
+
+option(UFCASE_SYSTEM_DEPS "Use installed SQLite and Expat" OFF)
+if(UFCASE_SYSTEM_DEPS)
+    find_package(SQLite3 3.31 REQUIRED)
+    find_package(EXPAT REQUIRED)
+else()
+    FetchContent_Declare(sqlite
+        URL https://www.sqlite.org/2025/sqlite-amalgamation-3510100.zip
+        URL_HASH SHA256=84A85D6A1B920234349F01720912C12391A4F0CB5CB998087E641DEE3EF8EF2E)
+    FetchContent_Declare(expat
+        URL https://codeload.github.com/libexpat/libexpat/zip/refs/tags/R_2_7_5
+        URL_HASH SHA256=3FC3080BD97ECD1A0F9827B94B3DF2DFE9EB7AFF5DFF2E7D794BA556A47BD40E
+        SOURCE_SUBDIR expat)
+    foreach(opt TOOLS EXAMPLES TESTS DOCS)
+        set(EXPAT_BUILD_${opt} OFF CACHE BOOL "")
+    endforeach()
+    set(EXPAT_SHARED_LIBS OFF CACHE BOOL "")
+    set(EXPAT_ENABLE_INSTALL OFF CACHE BOOL "")
+    FetchContent_MakeAvailable(sqlite expat)
+    add_library(sqlite3 STATIC ${sqlite_SOURCE_DIR}/sqlite3.c)
+    target_include_directories(sqlite3 PUBLIC ${sqlite_SOURCE_DIR})
+    target_compile_definitions(sqlite3 PRIVATE SQLITE_OMIT_LOAD_EXTENSION)
+    find_package(Threads REQUIRED)
+    target_link_libraries(sqlite3 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_library(SQLite::SQLite3 ALIAS sqlite3)
+    add_library(EXPAT::EXPAT ALIAS expat)
+endif()
+
+add_library(ufcase_query STATIC src/mum.cpp src/query.cpp)
+target_include_directories(ufcase_query PUBLIC include)
+target_compile_features(ufcase_query PUBLIC cxx_std_20)
+target_link_libraries(ufcase_query PRIVATE SQLite::SQLite3 EXPAT::EXPAT)
+add_executable(ufcase src/main.cpp)
+target_link_libraries(ufcase PRIVATE ufcase_query)
+if(MINGW)
+    target_link_options(ufcase PRIVATE -municode)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME query COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_query.py $<TARGET_FILE:ufcase>)
+endif()
