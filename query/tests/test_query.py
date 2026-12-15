@@ -38,7 +38,7 @@ class QueryTest(unittest.TestCase):
 
     def write(self, path, text):
         f = self.root / path
-        f.parent.mkdir(exist_ok=True)
+        f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text, encoding="utf-8")
         return f
 
@@ -123,6 +123,102 @@ class QueryTest(unittest.TestCase):
         self.assertEqual((a["name"], b["name"]), ("A", "B"))
         self.assertFalse(self.rows("list", "--after", b["id"], "--kind", "package"))
         cli("--snapshot", self.db, "list", "--limit", 1001, code=1)
+
+    def test_assembly_resources_and_chain(self):
+        # A package points at a deployment which in turn depends on the payload.
+        self.write("base.mum", mum("Base", """
+          <update><component><assemblyIdentity name="Deployment" version="1"/></component></update>"""))
+        self.write("deploy.manifest", f"""<assembly xmlns="{ASM}">
+          <assemblyIdentity version="1" name="Deployment"/>
+          <dependency><dependentAssembly dependencyType="install">
+            <assemblyIdentity name="Payload" version="1"/>
+          </dependentAssembly></dependency></assembly>""")
+        self.write("data.manifest", rf"""<assembly xmlns="{ASM}">
+          <assemblyIdentity name="Payload" version="1"/>
+          <file destinationPath="$(runtime.system32)\" name="Sample.DLL" sourceName="input.dll"/>
+          <registryKeys><registryKey keyName="HKEY_LOCAL_MACHINE\Software\Test">
+            <registryValue name="Enabled" valueType="REG_DWORD" value="0x01"/>
+            <registryValue valueType="REG_SZ" value="a&amp;b"/>
+          </registryKey></registryKeys>
+          <dependency><dependentAssembly><assemblyIdentity name="Payload" version="1"/></dependentAssembly></dependency>
+          </assembly>""")
+        self.write("other.manifest", f"""<assembly xmlns="{ASM}">
+          <assemblyIdentity name="Payload" version="2"/>
+          <file name="sample.dll" destinationPath="$(runtime.windows)"/>
+          </assembly>""")
+        stats = cli("import", self.root, "--out", self.db)
+        self.assertEqual((stats["files"], stats["keys"], stats["values"]), (2, 1, 2))
+        self.assertEqual(len(self.rows("file", "sample.DLL")), 2)
+        hit, = self.rows("file", "%windir%/System32/sample.dll")
+        self.assertEqual(hit["identity"]["version"], "1")
+        self.assertEqual(hit["attributes"]["sourceName"], "input.dll")
+        self.assertTrue(hit["locator"].endswith("/file[1]"))
+        key = r"HKLM\SOFTWARE\Test"
+        self.assertEqual(len(self.rows("reg", key)), 3)
+        value, = self.rows("reg", key, "--value", "enabled")
+        self.assertEqual(value["attributes"]["value"], "0x01")
+        default, = self.rows("reg", key, "--default")
+        self.assertEqual(default["attributes"]["value"], "a&b")
+        self.assertEqual(value["owner"], hit["owner"])
+        self.assertEqual(len(self.rows("resources", hit["owner"])), 4)
+        refs = self.rows("refs", value["owner"], "--in", "--depth", 3)
+        self.assertEqual(sorted(r["relation"] for r in refs), ["component", "dependency", "dependency"])
+        pkg, = self.rows("find", "Base")
+        self.assertEqual(refs[-1]["source"], pkg["id"])
+        self.assertEqual(refs[-1]["depth"], 2)
+        self.assertEqual(len(self.rows("refs", pkg["id"], "--depth", 3)), 3)
+
+    def test_import_image_and_compressed_issue(self):
+        self.write("servicing/Packages/p.mum", mum("P", ""))
+        self.write("WinSxS/Manifests/x.manifest", "DCM\x01bad")
+        self.write("unrelated.mum", mum("unrelated", ""))
+        stats = cli("import-image", self.root, "--out", self.db, code=2)
+        self.assertEqual((stats["imported"], stats["failed"]), (1, 1))
+        self.assertFalse(self.rows("find", "unrelated"))
+        self.assertIn("DCM", self.rows("issues")[0]["error"])
+
+    def test_real_xml_samples(self):
+        samples = Path(__file__).resolve().parents[2] / "docs" / "manifests"
+        stats = cli("import", samples, "--out", self.db, "--xml")
+        self.assertGreater(stats["files"], 10)
+        self.assertGreater(stats["values"], 100)
+        self.assertTrue(self.rows("file", "comctl32.dll"))
+        shell, = self.rows("file", r"%SystemRoot%\System32\shell32.dll")
+        self.assertEqual(shell["path"], "comp_shell32.xml")
+        key = (r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore"
+               r"\InboxApplications\Microsoft.Windows.StartMenuExperienceHost_10.0.22621.1928_neutral_neutral_cw5n1h2txyewy")
+        hits = self.rows("reg", key, "--value", "Path")
+        self.assertTrue(any(h["path"] == "comp_file_reg.xml" for h in hits))
+
+    def test_file_dependency_and_nested_filename(self):
+        self.write("x.manifest", rf"""<assembly xmlns="{ASM}">
+          <assemblyIdentity name="A"/>
+          <file name="sub\test.dll" destinationPath="$(runtime.windows)">
+            <dependencies><dependentAssembly>
+              <assemblyIdentity name="B"/>
+            </dependentAssembly></dependencies>
+          </file></assembly>""")
+        cli("import", self.root, "--out", self.db)
+        hit, = self.rows("file", "test.dll")
+        self.assertEqual(hit["location"], r"%SystemRoot%\sub\test.dll")
+        edge, = self.rows("refs", hit["owner"])
+        self.assertEqual(edge["relation"], "file_dependency")
+        self.assertEqual(edge["context"][0]["attrs"]["name"], r"sub\test.dll")
+
+    def test_legacy_snapshot(self):
+        db = sqlite3.connect(self.db)
+        db.executescript("""
+            PRAGMA application_id=1430668097;
+            PRAGMA user_version=1;
+            CREATE TABLE document(path,package,error);
+            CREATE TABLE entity(id,kind,name,identity,defined);
+            CREATE TABLE ref(id);
+            INSERT INTO document VALUES('legacy.mum',1,NULL);
+            INSERT INTO entity VALUES(1,'package','P','{"name":"P"}',1);
+        """)
+        db.close()
+        self.assertEqual(self.rows("show", 1)[0]["name"], "P")
+        cli("--snapshot", self.db, "file", "foo", code=1)
 
     def test_errors_and_read_only(self):
         cli("import", self.root, "--out", self.db, code=1)

@@ -10,13 +10,17 @@ namespace
 {
     using namespace ufcase;
     using detail::quote;
-    constexpr auto usage = R"(ufcase import INPUT --out DB [--json]
+    constexpr auto usage = R"(ufcase import INPUT --out DB [--xml] [--dictionary WCP_DLL] [--json]
+ufcase import-image WINDOWS --out DB [--dictionary WCP_DLL] [--json]
+ufcase --snapshot DB file NAME_OR_PATH [--json]
+ufcase --snapshot DB reg KEY [--value NAME|--default] [--json]
+ufcase --snapshot DB resources ID [--json]
 ufcase --snapshot DB stats|issues [--json]
 ufcase --snapshot DB list [--kind KIND] [--after ID] [--limit N] [--json]
 ufcase --snapshot DB find NAME [--kind package|assembly|capability] [--json]
 ufcase --snapshot DB show ID [--json]
 ufcase --snapshot DB refs ID [--in|--out] [--depth 1..64] [--json]
-INPUT is a .mum file or directory. IDs are local to one snapshot.
+INPUT is a .mum, .manifest, .xml or directory. IDs are local to one snapshot.
 Exit codes: 0 success, 1 error, 2 partial import (see issues).
 )";
     Id number(const std::string &input)
@@ -55,14 +59,28 @@ Exit codes: 0 success, 1 error, 2 partial import (see issues).
             if (json)
                 std::cout << "{\"schema_version\":1,\"imported\":" << s.imported
                           << ",\"failed\":" << s.failed << ",\"entities\":" << s.entities
-                          << ",\"references\":" << s.references << "}\n";
+                          << ",\"references\":" << s.references << ",\"files\":" << s.files
+                          << ",\"keys\":" << s.keys << ",\"values\":" << s.values << "}\n";
             else
                 std::cout << "Imported " << s.imported << ", failed " << s.failed << ", entities "
-                          << s.entities << ", references " << s.references << "\n";
+                          << s.entities << ", references " << s.references << ", files " << s.files
+                          << ", keys " << s.keys << ", values " << s.values << "\n";
         };
-        if (args.size() == 4 && args[0] == "import" && args[2] == "--out")
+        if (args.size() >= 4 && (args[0] == "import" || args[0] == "import-image") &&
+            args[2] == "--out")
         {
-            auto summary = import_mums(path(args[1]), path(args[3]));
+            ImportOptions options;
+            options.image = args[0] == "import-image";
+            for (size_t i = 4; i < args.size(); ++i)
+            {
+                if (args[i] == "--xml" && !options.image)
+                    options.include_xml = true;
+                else if (args[i] == "--dictionary" && i + 1 < args.size())
+                    options.dictionary = path(args[++i]);
+                else
+                    throw std::invalid_argument(usage);
+            }
+            auto summary = import_manifests(path(args[1]), path(args[3]), options);
             stats(summary);
             if (summary.failed)
                 std::cerr << "Incomplete snapshot. Inspect it with the issues command.\n";
@@ -92,7 +110,44 @@ Exit codes: 0 success, 1 error, 2 partial import (see issues).
             if (!json)
                 out << '\n';
         };
-        if (cmd == "issues" && args.size() == 3)
+        if ((cmd == "file" || cmd == "resources" || cmd == "reg") && args.size() >= 4)
+        {
+            std::vector<ResourceHit> hits;
+            if (cmd == "reg" && args.size() == 6 && args[4] == "--value")
+                hits = db.registry(args[3], &args[5]);
+            else if (cmd == "reg" && args.size() == 5 && args[4] == "--default")
+            {
+                const std::string empty;
+                hits = db.registry(args[3], &empty);
+            }
+            else if (args.size() != 4)
+                throw std::invalid_argument(usage);
+            else if (cmd == "reg")
+                hits = db.registry(args[3]);
+            else if (cmd == "file")
+                hits = db.files(args[3]);
+            else
+                hits = db.resources(number(args[3]));
+            std::map<Id, Entity> owners;
+            for (auto &r : hits)
+            {
+                if (!owners.contains(r.owner))
+                    owners.emplace(r.owner, db.get(r.owner));
+                auto &owner = owners.at(r.owner);
+                if (json)
+                    row("{\"owner\":" + std::to_string(r.owner) +
+                        ",\"identity\":" + owner.identity + ",\"kind\":" + quote(r.kind) +
+                        ",\"name\":" + quote(r.name) + ",\"location\":" + quote(r.location) +
+                        ",\"attributes\":" + r.attributes + ",\"path\":" + quote(r.path) +
+                        ",\"locator\":" + quote(r.locator) + ",\"line\":" + std::to_string(r.line) +
+                        "}");
+                else
+                    row(std::to_string(r.owner) + " " + owner.name + " " + r.kind + " " +
+                        r.location + (r.kind == "value" ? " " + r.attributes : "") + "  " + r.path +
+                        ":" + std::to_string(r.line));
+            }
+        }
+        else if (cmd == "issues" && args.size() == 3)
         {
             for (auto &i : db.issues())
                 row(json ? "{\"path\":" + quote(i.path) + ",\"error\":" + quote(i.message) + "}"

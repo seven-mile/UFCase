@@ -1,5 +1,6 @@
 #include <ufcase/query.h>
 #include "mum.h"
+#include "stack.h"
 #include <sqlite3.h>
 #include <algorithm>
 #include <unordered_set>
@@ -92,70 +93,117 @@ namespace ufcase
 
         constexpr auto schema = R"sql(
 PRAGMA application_id=1430668097;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 CREATE TABLE entity(
  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, identity TEXT NOT NULL,
  defined INTEGER NOT NULL CHECK(defined IN (0,1)), UNIQUE(kind,identity)
 );
-CREATE INDEX by_name ON entity(name COLLATE NOCASE,kind);
 CREATE TABLE document(
- path TEXT PRIMARY KEY NOT NULL, package INTEGER REFERENCES entity, error TEXT,
- CHECK((package IS NULL) != (error IS NULL))
+ id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, root INTEGER REFERENCES entity, error TEXT,
+ CHECK((root IS NULL) != (error IS NULL))
+);
+CREATE TABLE resource(
+ id INTEGER PRIMARY KEY, doc INTEGER NOT NULL REFERENCES document, kind TEXT NOT NULL,
+ name TEXT NOT NULL COLLATE NOCASE, location TEXT NOT NULL COLLATE NOCASE,
+ attributes TEXT NOT NULL, locator TEXT NOT NULL, line INTEGER NOT NULL
 );
 CREATE TABLE ref(
  id INTEGER PRIMARY KEY, source INTEGER NOT NULL REFERENCES entity,
  target INTEGER NOT NULL REFERENCES entity, relation TEXT NOT NULL,
- path TEXT NOT NULL REFERENCES document, locator TEXT NOT NULL, context TEXT NOT NULL,
+ path TEXT NOT NULL REFERENCES document(path), locator TEXT NOT NULL, context TEXT NOT NULL,
  line INTEGER NOT NULL, UNIQUE(path,locator)
 );
-CREATE INDEX outgoing ON ref(source,id);
-CREATE INDEX incoming ON ref(target,id);
 )sql";
 
-        Summary countRows(const Database &db)
+        Summary countRows(const Database &db, bool legacy = false)
         {
-            Statement s(db, R"(SELECT (SELECT count(package) FROM document),
+            Statement s(db, R"(SELECT (SELECT count(*) FROM document WHERE error IS NULL),
         (SELECT count(error) FROM document),(SELECT count(*) FROM entity),(SELECT count(*) FROM ref))");
             if (!s.next())
                 throw std::runtime_error("invalid snapshot");
-            return {s.number(0), s.number(1), s.number(2), s.number(3)};
+            Summary result{s.number(0), s.number(1), s.number(2), s.number(3)};
+            if (!legacy)
+            {
+                Statement counts(db, "SELECT kind,count(*) FROM resource GROUP BY kind");
+                while (counts.next())
+                {
+                    auto kind = counts.text(0);
+                    if (kind == "file")
+                        result.files = counts.number(1);
+                    if (kind == "key")
+                        result.keys = counts.number(1);
+                    if (kind == "value")
+                        result.values = counts.number(1);
+                }
+            }
+            return result;
         }
-        bool isMum(const fs::path &path)
+        bool accepts(const fs::path &path, bool onlyMum, bool xml)
         {
             auto ext = utf8(path.extension());
             for (char &c : ext)
                 c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            return ext == ".mum";
+            return ext == ".mum" || (!onlyMum && (ext == ".manifest" || (xml && ext == ".xml")));
         }
     } // namespace
 
-    Summary import_mums(const fs::path &input, const fs::path &output)
+    static Summary ingest(const fs::path &input, const fs::path &output, ImportOptions options,
+                          bool onlyMum)
     {
         if (fs::exists(output))
             throw std::runtime_error("output already exists");
         std::vector<fs::path> files;
         auto base = input;
-        if (fs::is_regular_file(input) && isMum(input))
+        auto collect = [&](const fs::path &directory) {
+            for (auto &entry : fs::recursive_directory_iterator(directory))
+                if (!entry.is_symlink() && accepts(entry.path(), onlyMum, options.include_xml) &&
+                    entry.is_regular_file())
+                    files.push_back(entry.path().lexically_relative(base));
+        };
+        if (options.image)
+        {
+            collect(input / "servicing" / "Packages");
+            collect(input / "WinSxS" / "Manifests");
+        }
+        else if (fs::is_regular_file(input) && accepts(input, onlyMum, true))
         {
             base = input.parent_path();
             files.push_back(input.filename());
         }
         else if (fs::is_directory(input))
-        {
-            for (auto &entry : fs::recursive_directory_iterator(input))
-                if (!entry.is_symlink() && isMum(entry.path()) && entry.is_regular_file())
-                    files.push_back(entry.path().lexically_relative(base));
-        }
+            collect(input);
         if (files.empty())
-            throw std::runtime_error("expected a .mum file or directory containing MUMs");
+            throw std::runtime_error("no manifest inputs");
         std::sort(files.begin(), files.end());
+        std::string dictionary;
+        if (!options.dictionary.empty())
+            dictionary = detail::load_dictionary(options.dictionary);
+#ifdef UFCASE_DCM
+        else if (options.image && fs::exists(input / "servicing/Version"))
+            dictionary = detail::load_dictionary(detail::stack_path(input));
+#endif
 
-        Database db(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+        return detail::capture(output, [&](const detail::AddDocument &add) {
+            for (const auto &file : files)
+                add(utf8(file), [&] { return detail::parse_manifest(base / file, dictionary); });
+        });
+    }
+
+    Summary detail::capture(const fs::path &output,
+                            const std::function<void(const AddDocument &)> &enumerate)
+    {
+        if (fs::exists(output))
+            throw std::runtime_error("output already exists");
+        Database db("", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+        db.exec("PRAGMA cache_size=-65536;");
         db.exec(schema);
         db.exec("BEGIN");
         Statement entity(db, "INSERT INTO entity VALUES(?,?,?,?,?)");
         Statement define(db, "UPDATE entity SET defined=1 WHERE id=?");
-        Statement doc(db, "INSERT INTO document(path,package) VALUES(?,?)");
+        Statement doc(db, "INSERT INTO document(path,root) VALUES(?,?)");
+        Statement resource(db,
+                           "INSERT INTO resource(doc,kind,name,location,attributes,locator,line) "
+                           "VALUES(?,?,?,?,?,?,?)");
         Statement issue(db, "INSERT INTO document(path,error) VALUES(?,?)");
         Statement ref(db, "INSERT INTO ref(source,target,relation,path,locator,context,line) "
                           "VALUES(?,?,?,?,?,?,?)");
@@ -170,51 +218,124 @@ CREATE INDEX incoming ON ref(target,id);
                 define.run(id);
             return id;
         };
-        for (const auto &file : files)
-        {
-            auto path = utf8(file);
+        enumerate([&](const std::string &path, const Loader &load) {
             detail::Manifest manifest;
             try
             {
-                manifest = detail::parse_mum(base / file);
+                manifest = load();
             }
             catch (const detail::InvalidManifest &e)
             {
                 issue.run(path, std::string(e.what()));
-                continue;
+                return;
             }
-            auto source = intern(manifest.package, true);
+            auto source = intern(manifest.root, true);
             doc.run(path, source);
+            auto docId = sqlite3_last_insert_rowid(db.handle.get());
+            for (auto &item : manifest.resources)
+                resource.run(docId, item.kind, item.name, item.location, item.attributes,
+                             item.locator, item.line);
             for (auto &r : manifest.declarations)
                 ref.run(source, intern(r.target, false), r.relation, path, r.locator, r.context,
                         r.line);
-        }
-        db.exec("COMMIT");
+        });
+        db.exec(R"sql(
+CREATE INDEX by_name ON entity(name COLLATE NOCASE,kind);
+CREATE INDEX by_resource_name ON resource(kind,name);
+CREATE INDEX by_location ON resource(location,kind,name);
+CREATE INDEX by_doc ON resource(doc);
+CREATE INDEX by_root ON document(root);
+CREATE INDEX outgoing ON ref(source,id);
+CREATE INDEX incoming ON ref(target,id);
+COMMIT;)sql");
         auto summary = countRows(db);
-        // Publish only after the in-memory transaction succeeds.
+        db.exec("CREATE TABLE totals(imported,failed,entities,refs,files,keys,vals)");
+        Statement totals(db, "INSERT INTO totals VALUES(?,?,?,?,?,?,?)");
+        totals.run(summary.imported, summary.failed, summary.entities, summary.references,
+                   summary.files, summary.keys, summary.values);
+        // Publish only after the temporary database transaction succeeds.
         Statement save(db, "VACUUM INTO ?");
         save.run(utf8(fs::absolute(output)));
         return summary;
     }
 
+    Summary import_mums(const fs::path &input, const fs::path &output)
+    {
+        return ingest(input, output, {}, true);
+    }
+    Summary import_manifests(const fs::path &input, const fs::path &output, ImportOptions options)
+    {
+        return ingest(input, output, options, false);
+    }
     struct Snapshot::Impl : Database
     {
+        bool legacy = false;
         explicit Impl(const fs::path &path)
             : Database(utf8(fs::absolute(path)), SQLITE_OPEN_READONLY)
         {
             Statement app(*this, "PRAGMA application_id"), version(*this, "PRAGMA user_version");
             if (!app.next() || app.number(0) != 1430668097 || !version.next() ||
-                version.number(0) != 1)
+                (version.number(0) != 1 && version.number(0) != 2))
                 throw std::runtime_error("not a UFCase snapshot or unsupported schema version");
+            legacy = version.number(0) == 1;
+        }
+        std::vector<ResourceHit> lookup(const std::string &filter, const std::string &key,
+                                        const std::string *value = nullptr, Id owner = 0) const
+        {
+            if (legacy)
+                throw std::runtime_error("schema v1 has no resource index, reimport manifests");
+            auto sql =
+                "SELECT d.root,r.kind,r.name,r.location,r.attributes,d.path,r.locator,r.line FROM "
+                "resource r "
+                "JOIN document d ON r.doc=d.id WHERE " +
+                filter + " ORDER BY r.id";
+            Statement rows(*this, sql.c_str());
+            if (owner)
+                rows.bind(1, owner);
+            else
+                rows.bind(1, key);
+            if (value)
+                rows.bind(2, *value);
+            std::vector<ResourceHit> result;
+            while (rows.next())
+                result.push_back({rows.number(0), rows.text(1), rows.text(2), rows.text(3),
+                                  rows.text(4), rows.text(5), rows.text(6),
+                                  static_cast<int>(rows.number(7))});
+            return result;
         }
     };
+    std::vector<ResourceHit> Snapshot::files(const std::string &name) const
+    {
+        auto path = detail::normalize_path(name, false);
+        return db->lookup(path.find('\\') == std::string::npos ? "r.kind='file' AND r.name=?"
+                                                               : "r.kind='file' AND r.location=?",
+                          path);
+    }
+    std::vector<ResourceHit> Snapshot::registry(const std::string &key,
+                                                const std::string *value) const
+    {
+        return db->lookup(value ? "r.kind='value' AND r.location=? AND r.name=?"
+                                : "r.kind IN ('key','value') AND r.location=?",
+                          detail::normalize_path(key, true), value);
+    }
+    std::vector<ResourceHit> Snapshot::resources(Id owner) const
+    {
+        get(owner);
+        return db->lookup("d.root=?", "", nullptr, owner);
+    }
     Snapshot::Snapshot(const fs::path &file) : db(std::make_unique<Impl>(file))
     {
     }
     Snapshot::~Snapshot() = default;
     Summary Snapshot::summary() const
     {
-        return countRows(*db);
+        if (db->legacy)
+            return countRows(*db, true);
+        Statement s(*db, "SELECT imported,failed,entities,refs,files,keys,vals FROM totals");
+        if (!s.next())
+            throw std::runtime_error("missing snapshot summary");
+        return {s.number(0), s.number(1), s.number(2), s.number(3),
+                s.number(4), s.number(5), s.number(6)};
     }
     std::vector<Issue> Snapshot::issues() const
     {

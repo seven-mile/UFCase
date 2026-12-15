@@ -32,6 +32,41 @@ namespace ufcase::detail
         return result + '"';
     }
 
+    std::string normalize_path(std::string path, bool registry)
+    {
+        std::replace(path.begin(), path.end(), '/', '\\');
+        while (!path.empty() && path.back() == '\\')
+            path.pop_back();
+        auto prefix = path.substr(0, path.find('\\'));
+        auto lower = prefix;
+        for (char &c : lower)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        static const std::map<std::string, std::string> registryNames = {
+            {"hkey_local_machine", "HKLM"},
+            {"hkey_current_user", "HKCU"},
+            {"hkey_classes_root", "HKCR"},
+            {"hkey_users", "HKU"},
+            {"hkey_current_config", "HKCC"}};
+        static const std::map<std::string, std::string> folders = {
+            {"$(runtime.windows)", "%SystemRoot%"},
+            {"%windir%", "%SystemRoot%"},
+            {"$(runtime.system32)", "%SystemRoot%\\System32"},
+            {"$(runtime.syswow64)", "%SystemRoot%\\SysWOW64"},
+            {"$(runtime.wbem)", "%SystemRoot%\\System32\\wbem"},
+            {"$(runtime.fonts)", "%SystemRoot%\\Fonts"},
+            {"$(runtime.programfiles)", "%ProgramFiles%"},
+            {"$(runtime.commonfiles)", "%CommonProgramFiles%"},
+            {"$(runtime.programdata)", "%ProgramData%"},
+            {"$(runtime.userprofile)", "%UserProfile%"},
+            {"$(runtime.inf)", "%SystemRoot%\\INF"},
+            {"$(runtime.drivers)", "%SystemRoot%\\System32\\drivers"}};
+        auto &aliases = registry ? registryNames : folders;
+        if (auto i = aliases.find(lower); i != aliases.end())
+            path.replace(0, prefix.size(), i->second);
+        return path;
+    }
+
     namespace
     {
         using Attributes = std::map<std::string, std::string>;
@@ -60,17 +95,44 @@ namespace ufcase::detail
             std::vector<Frame> stack;
             std::exception_ptr error;
             bool package = false;
+            std::string key;
+
+            std::string locator() const
+            {
+                std::string out;
+                for (auto &f : stack)
+                    out += "/" + f.name + "[" + std::to_string(f.index) + "]";
+                return out;
+            }
+            void resource(std::string kind, std::string name, std::string location)
+            {
+                auto where = locator();
+                evidenceBytes += location.size() + where.size() + stack.back().attrs.size();
+                if (evidenceBytes > 64 * 1024 * 1024)
+                    throw InvalidManifest("manifest evidence exceeds 64 MiB");
+                result.resources.push_back({kind, std::move(name), std::move(location),
+                                            stack.back().attrs, std::move(where),
+                                            static_cast<int>(XML_GetCurrentLineNumber(parser))});
+            }
             size_t evidenceBytes = 0;
 
             void start(std::string_view element, const char **pairs)
             {
                 if (stack.size() >= 128)
                     throw InvalidManifest("element nesting exceeds 128");
-                constexpr std::string_view prefix = "urn:schemas-microsoft-com:asm.v3|";
-                std::string tag =
-                    element.starts_with(prefix) ? std::string(element.substr(prefix.size())) : "#";
+                std::string tag = "#";
+                for (std::string_view ns :
+                     {"urn:schemas-microsoft-com:asm.v3|", "urn:schemas-microsoft-com:asm.v1|",
+                      "urn:schemas-microsoft-com:asm.v2|"})
+                {
+                    if (element.starts_with(ns))
+                    {
+                        tag = element.substr(ns.size());
+                        break;
+                    }
+                }
                 if (stack.empty() && tag != "assembly")
-                    throw InvalidManifest("expected asm.v3 assembly");
+                    throw InvalidManifest("expected assembly namespace");
                 Attributes attrs;
                 for (; *pairs; pairs += 2)
                     attrs.emplace(pairs[0], pairs[1]);
@@ -81,6 +143,27 @@ namespace ufcase::detail
                     path += "/" + f.name;
                 if (path == "/assembly/package")
                     package = true;
+                if (path == "/assembly/file")
+                {
+                    auto name = attrs["name"];
+                    if (name.empty())
+                        throw InvalidManifest("file missing name");
+                    auto folder = normalize_path(attrs["destinationPath"], false);
+                    std::replace(name.begin(), name.end(), '/', '\\');
+                    auto leaf = name.substr(name.find_last_of('\\') + 1);
+                    resource("file", leaf, folder.empty() ? name : folder + "\\" + name);
+                }
+                else if (path == "/assembly/registryKeys/registryKey")
+                {
+                    key = normalize_path(attrs["keyName"], true);
+                    if (key.empty())
+                        throw InvalidManifest("missing registry keyName");
+                    resource("key", "", key);
+                }
+                else if (path == "/assembly/registryKeys/registryKey/registryValue")
+                {
+                    resource("value", attrs["name"], key);
+                }
                 if (tag != "assemblyIdentity" && tag != "capabilityIdentity")
                     return;
                 if (std::any_of(stack.begin(), stack.end(), [](auto &f) { return f.name == "#"; }))
@@ -91,12 +174,19 @@ namespace ufcase::detail
                 std::string relation;
                 if (path == "/assembly/assemblyIdentity")
                 {
-                    if (!result.package.name.empty())
-                        throw InvalidManifest("duplicate package identity");
-                    result.package = target;
+                    if (!result.root.name.empty())
+                        throw InvalidManifest("duplicate root identity");
+                    result.root = target;
                     return;
                 }
-                if (path == "/assembly/package/update/component/assemblyIdentity")
+                if (path == "/assembly/dependency/dependentAssembly/assemblyIdentity")
+                    relation = "dependency";
+                else if (path == "/assembly/file/dependencies/dependentAssembly/assemblyIdentity")
+                    relation = "file_dependency";
+                else if (path == "/assembly/migration/supportedComponents/supportedComponent/"
+                                 "assemblyIdentity")
+                    relation = "migration";
+                else if (path == "/assembly/package/update/component/assemblyIdentity")
                     relation = "component";
                 else if (path == "/assembly/package/update/driver/assemblyIdentity")
                     relation = "driver";
@@ -123,10 +213,10 @@ namespace ufcase::detail
                     target.kind = "assembly";
 
                 // Preserve every occurrence and the containing update/parent conditions.
-                std::string locator, context = "[";
+                auto where = locator();
+                std::string context = "[";
                 for (auto &f : stack)
                 {
-                    locator += "/" + f.name + "[" + std::to_string(f.index) + "]";
                     if (&f != &stack.back() && f.attrs != "{}")
                     {
                         if (context.size() > 1)
@@ -135,21 +225,38 @@ namespace ufcase::detail
                     }
                 }
                 context += ']';
-                evidenceBytes += context.size() + locator.size();
+                evidenceBytes += context.size() + where.size();
                 if (evidenceBytes > 64 * 1024 * 1024)
                     throw InvalidManifest("manifest evidence exceeds 64 MiB");
-                result.declarations.push_back({std::move(target), relation, std::move(locator),
+                result.declarations.push_back({std::move(target), relation, std::move(where),
                                                std::move(context),
                                                static_cast<int>(XML_GetCurrentLineNumber(parser))});
             }
         };
     } // namespace
 
-    Manifest parse_mum(const std::filesystem::path &path)
+    Manifest parse_manifest(const std::filesystem::path &path, const std::string &dictionary)
     {
         std::ifstream in(path, std::ios::binary);
         if (!in)
             throw InvalidManifest("cannot open file");
+        std::string bytes;
+        std::array<char, 32768> buf;
+        while (in)
+        {
+            in.read(buf.data(), buf.size());
+            bytes.append(buf.data(), in.gcount());
+            if (bytes.size() > max_manifest_bytes)
+                throw InvalidManifest("manifest exceeds 32 MiB");
+        }
+        if (in.bad() || !in.eof())
+            throw InvalidManifest("read failed");
+        if (bytes.starts_with("DCM"))
+            bytes = decode_dcm(bytes, dictionary);
+        return parse_xml(bytes, utf8(path.extension()));
+    }
+    Manifest parse_xml(const std::string &bytes, std::string ext)
+    {
         std::unique_ptr<XML_ParserStruct, decltype(&XML_ParserFree)> xml(
             XML_ParserCreateNS(nullptr, '|'), XML_ParserFree);
         if (!xml)
@@ -179,29 +286,23 @@ namespace ufcase::detail
                 if (!p.error)
                     p.stack.pop_back();
             });
-        std::array<char, 32768> buf;
-        size_t size = 0;
-        do
+        if (XML_Parse(xml.get(), bytes.data(), static_cast<int>(bytes.size()), XML_TRUE) ==
+            XML_STATUS_ERROR)
         {
-            in.read(buf.data(), buf.size());
-            if (in.bad() || (in.fail() && !in.eof()))
-                throw InvalidManifest("read failed");
-            size += in.gcount();
-            if (size > 32 * 1024 * 1024)
-                throw InvalidManifest("manifest exceeds 32 MiB");
-            if (XML_Parse(xml.get(), buf.data(), static_cast<int>(in.gcount()), in.eof()) ==
-                XML_STATUS_ERROR)
-            {
-                if (state.error)
-                    std::rethrow_exception(state.error);
-                auto code = XML_GetErrorCode(xml.get());
-                throw InvalidManifest(
-                    "line " + std::to_string(XML_GetCurrentLineNumber(xml.get())) + ": " +
-                    (code == XML_ERROR_ABORTED ? "DOCTYPE forbidden" : XML_ErrorString(code)));
-            }
-        } while (!in.eof());
-        if (!state.package || state.result.package.name.empty())
+            if (state.error)
+                std::rethrow_exception(state.error);
+            auto code = XML_GetErrorCode(xml.get());
+            throw InvalidManifest(
+                "line " + std::to_string(XML_GetCurrentLineNumber(xml.get())) + ": " +
+                (code == XML_ERROR_ABORTED ? "DOCTYPE forbidden" : XML_ErrorString(code)));
+        }
+        for (char &c : ext)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        if (state.result.root.name.empty() || (ext == ".mum" && !state.package))
             throw InvalidManifest("missing package or root identity");
+        if (!state.package)
+            state.result.root.kind = "assembly";
         return std::move(state.result);
     }
 } // namespace ufcase::detail

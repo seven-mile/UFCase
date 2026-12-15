@@ -1,9 +1,9 @@
 name: Offline query
 on:
   push:
-    paths: ['query/**', '.github/workflows/query.yml']
+    paths: ['query/**', 'docs/manifests/**', '.github/workflows/query.yml']
   pull_request:
-    paths: ['query/**', '.github/workflows/query.yml']
+    paths: ['query/**', 'docs/manifests/**', '.github/workflows/query.yml']
 permissions:
   contents: read
 jobs:
